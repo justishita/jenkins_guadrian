@@ -1,5 +1,6 @@
 database_url: null
 database_timeout_seconds: 3
+database_pool_size: 20
 enable_slow: false
 enable_cpu: false
 enable_leak: false
