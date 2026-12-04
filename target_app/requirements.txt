@@ -1,5 +1,5 @@
 asyncpg==0.30.0
-fastapi==0.115.12
+fastapi==0.999.0
 flake8==7.1.1
 httpx==0.28.1
 prometheus-client==0.21.1
