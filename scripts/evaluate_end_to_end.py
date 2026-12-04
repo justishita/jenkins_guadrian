@@ -1,14 +1,10 @@
 """Week 8: end-to-end accuracy on real injected faults.
 
-**Owner:** P2. Every fault pushed by ``scripts/inject_fault.py`` (branch ``fault/<scenario>-<timestamp>``) goes
-through the real stack: Jenkins builds it, the webhook opens an incident, the three agents investigate and the
-Coordinator writes a report. This script finds those incidents, reads what each agent concluded and what the
-Coordinator decided (``data/reports``), and scores them against the injector's ground truth:
-
-    tc01_unit_test       -> code_test_failure
-    tc02_compile_syntax  -> build_compilation_failure
-    tc02_compile_import  -> dependency_regression
-    tc10_flaky           -> flaky_test
+**Owner:** P2. Every fault pushed by ``scripts/inject_fault.py`` goes through the real stack: Jenkins builds it, the
+webhook opens an incident, the three agents investigate and the Coordinator writes a report. This script finds those
+incidents, reads what each agent concluded and what the Coordinator decided (``data/reports``), and scores them against
+the answer key ``results/fault_manifest.jsonl`` (older ``fault/<scenario>-<timestamp>`` branches carry the answer in
+their name). The faults and their true causes are in ``scripts/fault_catalog.py``.
 
 It reports, for the Coordinator and for each agent separately, accuracy with a 95% Wilson interval (the samples are
 few, so a bare percentage would overstate what is known), every miss in full, where each miss was lost (no agent was
@@ -44,24 +40,20 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from backend.ui.reports import derive, summarize  # noqa: E402  (the same derivation the UI shows)
+from scripts.fault_catalog import EXPECTED  # noqa: E402
 
-#: What each injected fault really is (``scripts/inject_fault.py`` writes the same into its ground-truth file).
-EXPECTED = {
-    "tc01_unit_test": "code_test_failure",
-    "tc02_compile_syntax": "build_compilation_failure",
-    "tc02_compile_import": "dependency_regression",
-    "tc10_flaky": "flaky_test",
-}
 #: Labels the project's own files disagree about. `scenarios/jenkins_tc02_compile_import.json` (the injector's ground truth) calls a missing-module
 #: import a dependency_regression; the Jenkins agent's rules and its tests (`test_collection_import_error_is_compilation_failure_not_test_failure`)
 #: call it a build_compilation_failure. The headline stays strict (the injector's label); the lenient figure is printed next to it so that
 #: neither definition is chosen after seeing the results.
 ALSO_ACCEPTED: dict[str, set[str]] = {"tc02_compile_import": {"build_compilation_failure"}}
 AGENTS = ("jenkins_agent", "metrics_agent", "code_agent")
+MANIFEST = REPO / "results" / "fault_manifest.jsonl"
 BRANCH = re.compile(r"^fault/(?P<scenario>.+)-\d{8}T\d+Z$")
 INCIDENT_SQL = (
     "SELECT id, coalesce(branch, ''), job_name, coalesce(build_number, 0), created_at "
-    "FROM incidents WHERE branch LIKE 'fault/%' OR job_name LIKE '%fault%2F%' ORDER BY created_at"
+    "FROM incidents WHERE branch LIKE 'change/%' OR branch LIKE 'fault/%' OR job_name LIKE '%change%2F%' OR job_name LIKE '%fault%2F%' "
+    "ORDER BY created_at"
 )
 
 
@@ -130,7 +122,18 @@ def branch_of(row: dict[str, Any]) -> str:
     return unquote(job.split("/", 1)[1]) if "/" in job else job  # target-app/fault%2Ftc01...
 
 
-def scenario_of(branch: str) -> str | None:
+def read_manifest(path: Path) -> dict[str, str]:
+    """branch -> scenario, from the answer key the injector writes."""
+    if not path.is_file():
+        return {}
+    entries = (json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip())
+    return {entry["branch"]: entry["scenario"] for entry in entries}
+
+
+def scenario_of(branch: str, manifest: dict[str, str] | None = None) -> str | None:
+    known = (read_manifest(MANIFEST) if manifest is None else manifest).get(branch)
+    if known:
+        return known
     match = BRANCH.match(branch)
     return match.group("scenario") if match else None
 
@@ -211,6 +214,8 @@ def score(samples: list[Sample]) -> dict[str, Any]:
     per_scenario: dict[str, dict[str, Any]] = {}
     for scenario in EXPECTED:
         group = [s for s in scored if s.scenario == scenario]
+        if not group:
+            continue
         per_scenario[scenario] = {
             "expected": EXPECTED[scenario],
             **rate(sum(1 for s in group if s.correct), len(group)),

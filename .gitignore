@@ -38,3 +38,6 @@ data/blackboard/
 htmlcov/
 data/demo_ui/
 data/remediations/
+
+# answer key for the fault-injection evaluation: agents must never see it
+results/fault_manifest.jsonl

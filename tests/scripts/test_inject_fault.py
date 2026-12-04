@@ -1,10 +1,14 @@
 import ast
+import json
 import subprocess
 
 import pytest
 
+from scripts.fault_catalog import FAULTS
 from scripts.inject_fault import (
     SUPPORTED_SCENARIOS,
+    FaultInfo,
+    record_fault,
     _multibranch_build_url,
     _validate_repository,
     apply_fault,
@@ -18,6 +22,9 @@ def _copy_target_app(repo, source_root):
     for relative in (
         "target_app/app/main.py",
         "target_app/tests/test_orders.py",
+        "target_app/requirements.txt",
+        "target_app/config/settings.yaml",
+        "target_app/app/db_client.py",
     ):
         destination = repo / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -36,34 +43,42 @@ def test_fault_scenarios_are_idempotent_and_report_ground_truth(
     source_root = Path(__file__).resolve().parents[2]
     _copy_target_app(repo, source_root)
 
+    relative = f"target_app/{FAULTS[scenario].file}"
+    original = (repo / relative).read_bytes()
     first = apply_fault(repo, scenario)
     first_source = (repo / first.file).read_bytes()
     second = apply_fault(repo, scenario)
 
-    assert first == second
+    assert first.file == relative
+    assert first_source != original
     assert (repo / first.file).read_bytes() == first_source
+    assert first.expected_failure_type == second.expected_failure_type == FAULTS[scenario].expected
     assert first.line > 0
-    assert first.expected_failure_type in {
-        "code_test_failure",
-        "build_compilation_failure",
-        "dependency_regression",
-        "flaky_test",
-    }
-
-    source_lines = first_source.decode("utf-8").splitlines()
-    assert source_lines[first.line - 1]
-    if scenario == "tc01_unit_test":
-        assert 'assert order["quantity"] == 4' in source_lines[first.line - 1]
-    elif scenario == "tc02_compile_syntax":
-        assert "app = create_app(" in source_lines[first.line - 1]
-        with pytest.raises(SyntaxError):
+    if first.file.endswith(".py"):
+        if first.expected_failure_type == "build_compilation_failure":
+            with pytest.raises(SyntaxError):
+                ast.parse(first_source.decode("utf-8"))
+        else:
             ast.parse(first_source.decode("utf-8"))
-    elif scenario == "tc10_flaky":
-        assert "assert random.random() < 0.5" in source_lines[first.line - 1]
-        ast.parse(first_source.decode("utf-8"))
-    else:
-        assert "_jenkins_fault_injection_missing_module_" in source_lines[first.line - 1]
-        ast.parse(first_source.decode("utf-8"))
+
+
+@pytest.mark.parametrize("scenario", SUPPORTED_SCENARIOS)
+def test_nothing_the_agents_see_names_the_fault(scenario):
+    fault = FAULTS[scenario]
+    visible = f"{fault.message} {fault.new}".lower()
+    for giveaway in ("fault", "inject", "flaky", "broken", "syntax error", "regression", fault.expected, scenario):
+        assert giveaway not in visible
+
+
+def test_the_answer_key_is_written_outside_the_commit(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+
+    path = record_fault(repo, "change/abc123", "tc03_dependency_regression", FaultInfo("target_app/requirements.txt", 4, "dependency_regression"))
+
+    assert path == repo.resolve() / "results" / "fault_manifest.jsonl"
+    assert json.loads(path.read_text(encoding="utf-8"))["scenario"] == "tc03_dependency_regression"
 
 
 def test_fault_creation_refuses_main(tmp_path):

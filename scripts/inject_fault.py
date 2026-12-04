@@ -1,16 +1,19 @@
 """Create and push controlled Jenkins fault-injection branches.
 
+The faults are listed in ``scripts/fault_catalog.py``. The branch is named ``change/<random>``, the commit carries an
+ordinary message and only the faulted file, and which fault it was is written to ``results/fault_manifest.jsonl`` on
+this machine, so the agents under evaluation cannot read the answer.
+
 Usage:
-    python scripts/inject_fault.py tc01_unit_test
-    python scripts/inject_fault.py tc02_compile_syntax
-    python scripts/inject_fault.py tc02_compile_import
-    python scripts/inject_fault.py revert fault/tc01_unit_test-<timestamp>
+    python scripts/inject_fault.py list
+    python scripts/inject_fault.py tc03_dependency_regression
+    python scripts/inject_fault.py revert change/<id>
+    python scripts/inject_fault.py trigger change/<id>
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -21,19 +24,19 @@ import sys
 import time
 from typing import NamedTuple
 from urllib.parse import quote
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.fault_catalog import FAULTS  # noqa: E402
 
 
 LOGGER = logging.getLogger("inject_fault")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGET_APP = Path("target_app")
 SCENARIOS_DIR = Path("scenarios")
-SUPPORTED_SCENARIOS = (
-    "tc01_unit_test",
-    "tc02_compile_syntax",
-    "tc02_compile_import",
-    "tc10_flaky",
-)
-MISSING_MODULE_IMPORT = "import _jenkins_fault_injection_missing_module_"
+SUPPORTED_SCENARIOS = tuple(FAULTS)
+BRANCH_PREFIXES = ("change/", "fault/")  # fault/ is what earlier runs pushed
 COAUTHOR_TRAILER = "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
 
 
@@ -117,112 +120,57 @@ def _replace_idempotently(path: Path, original: str, faulted: str) -> int:
 
 
 def apply_fault(repo: Path, scenario: str) -> FaultInfo:
-    """Apply one whitelisted fault, returning its ground-truth location."""
+    """Apply one catalogued fault, returning its ground-truth location. Applying it twice changes nothing."""
     if scenario not in SUPPORTED_SCENARIOS:
         raise ValueError(f"unsupported scenario: {scenario}")
+    fault = FAULTS[scenario]
+    relative_file = TARGET_APP / fault.file
+    path = repo / relative_file
+    raw = path.read_bytes().decode("utf-8")
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    old, new = (text.replace("\n", newline) for text in (fault.old, fault.new))
 
-    if scenario == "tc01_unit_test":
-        relative_file = TARGET_APP / "tests" / "test_orders.py"
-        path = repo / relative_file
-        line = _replace_idempotently(
-            path,
-            'assert order["quantity"] == 3',
-            'assert order["quantity"] == 4',
-        )
-        failure_type = "code_test_failure"
-    elif scenario == "tc02_compile_syntax":
-        relative_file = TARGET_APP / "app" / "main.py"
-        path = repo / relative_file
-        line = _replace_idempotently(
-            path,
-            "app = create_app()",
-            "app = create_app(",
-        )
-        failure_type = "build_compilation_failure"
-    elif scenario == "tc10_flaky":
-        relative_file = TARGET_APP / "tests" / "test_orders.py"
-        path = repo / relative_file
-        lines = _read_lines(path)
-        flaky_marker = "def test_flaky_random_order_check"
-        existing_idx = next(
-            (i for i, l in enumerate(lines) if flaky_marker in l),
-            None,
-        )
-        if existing_idx is not None:
-            assert_idx = next(
-                (
-                    i
-                    for i in range(existing_idx, min(len(lines), existing_idx + 10))
-                    if "random.random() < 0.5" in lines[i]
-                ),
-                existing_idx + 2,
-            )
-            line = assert_idx + 1
-        else:
-            newline = "\r\n" if (lines and lines[-1].endswith("\r\n")) else "\n"
-            if lines and not lines[-1].endswith(("\n", "\r")):
-                lines[-1] = lines[-1] + newline
-            flaky_snippet = [
-                newline,
-                f"def test_flaky_random_order_check() -> None:{newline}",
-                f"    import random{newline}",
-                f"    assert random.random() < 0.5{newline}",
-            ]
-            lines.extend(flaky_snippet)
-            _write_lines(path, lines)
-            line = len(lines)
-        failure_type = "flaky_test"
+    if not old:  # append
+        marker = new.strip().splitlines()[-1]
+        if marker not in raw:
+            raw = raw.rstrip("\r\n") + newline + new
+        offset = raw.index(marker)
+    # new may be part of old (a truncated line), so its presence alone does not mean the fault is applied
+    elif new and new in raw and (old in new or old not in raw):
+        offset = raw.index(new)
     else:
-        relative_file = TARGET_APP / "app" / "main.py"
-        path = repo / relative_file
-        lines = _read_lines(path)
-        imports = [
-            index for index, source_line in enumerate(lines)
-            if source_line.strip() == MISSING_MODULE_IMPORT
-        ]
-        if len(imports) == 1:
-            line = imports[0] + 1
-        elif imports:
-            raise RuntimeError(f"found duplicate injected imports in {path}")
-        else:
-            insertion = next(
-                (
-                    index
-                    for index, source_line in enumerate(lines)
-                    if source_line.startswith(("import ", "from "))
-                ),
-                None,
-            )
-            if insertion is None:
-                raise RuntimeError(f"no import section found in {path}")
-            newline = "\r\n" if lines[insertion].endswith("\r\n") else "\n"
-            lines.insert(insertion, MISSING_MODULE_IMPORT + newline)
-            _write_lines(path, lines)
-            line = insertion + 1
-        failure_type = "dependency_regression"
-
-    return FaultInfo(relative_file.as_posix(), line, failure_type)
+        found = raw.count(old)
+        if found != 1:
+            # a removed line that is already gone counts as applied
+            if not new and found == 0:
+                return FaultInfo(relative_file.as_posix(), 1, fault.expected)
+            raise RuntimeError(f"expected exactly one {fault.old!r} in {path}, found {found}")
+        offset = raw.index(old)
+        raw = raw.replace(old, new, 1)
+    path.write_bytes(raw.encode("utf-8"))
+    line = raw[:offset].count("\n") + 1
+    return FaultInfo(relative_file.as_posix(), line, fault.expected)
 
 
-def _write_ground_truth(repo: Path, scenario: str, info: FaultInfo) -> Path:
-    path = repo / SCENARIOS_DIR / f"{scenario}.json"
+def manifest_path(repo: Path) -> Path:
+    """The answer key, in the main checkout even when injecting from a throwaway worktree. Never committed."""
+    common = Path(_git(repo, "rev-parse", "--git-common-dir"))
+    common = common if common.is_absolute() else repo / common
+    return common.resolve().parent / "results" / "fault_manifest.jsonl"
+
+
+def record_fault(repo: Path, branch: str, scenario: str, info: FaultInfo) -> Path:
+    path = manifest_path(repo)
     path.parent.mkdir(parents=True, exist_ok=True)
-    document = {
+    entry = {
+        "branch": branch,
         "scenario": scenario,
         "file": info.file,
         "line": info.line,
         "expected_failure_type": info.expected_failure_type,
     }
-    temporary = path.with_suffix(".json.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(document, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, path)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, sort_keys=True) + "\n")
     return path
 
 
@@ -248,29 +196,18 @@ def create_fault_branch(repo: Path, scenario: str) -> str:
     _validate_repository(repo)
     _require_clean_tree(repo)
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    branch = f"fault/{scenario}-{timestamp}"
+    branch = f"change/{uuid4().hex[:12]}"
     if _fault_branch_exists(repo, branch):
         raise RuntimeError(f"branch already exists: {branch}")
 
     _git(repo, "switch", "-c", branch)
     info = apply_fault(repo, scenario)
-    ground_truth = _write_ground_truth(repo, scenario, info)
-    target_file = repo / info.file
-    relative_ground_truth = ground_truth.relative_to(repo).as_posix()
-
-    messages = {
-        "tc01_unit_test": "test: introduce assertion fault in sample orders",
-        "tc02_compile_syntax": "build: introduce syntax error in sample app",
-        "tc02_compile_import": "build: introduce missing dependency in sample app",
-        "tc10_flaky": "test: introduce non-deterministic assertion in sample orders",
-    }
-    _git(repo, "add", "--", info.file, relative_ground_truth)
+    _git(repo, "add", "--", info.file)
     _git(
         repo,
         "commit",
         "-m",
-        messages[scenario],
+        FAULTS[scenario].message,
         "-m",
         COAUTHOR_TRAILER,
     )
@@ -281,7 +218,7 @@ def create_fault_branch(repo: Path, scenario: str) -> str:
         f"{jenkins_url}/job/target-app/job/{quote(branch, safe='')}/"
     )
     LOGGER.info("Injected %s into %s:%d", scenario, info.file, info.line)
-    LOGGER.info("Ground truth: %s", relative_ground_truth)
+    LOGGER.info("Answer key: %s", record_fault(repo, branch, scenario, info))
     LOGGER.info("Jenkins build URL: %s", build_url)
     LOGGER.info("Pushed branch: %s", branch)
     return branch
@@ -394,8 +331,8 @@ def trigger_multibranch_build(
 
 def revert_fault_branch(repo: Path, branch: str) -> None:
     _validate_repository(repo, allow_main=True)
-    if not branch.startswith("fault/") or branch.count("/") != 1:
-        raise ValueError("revert requires an exact fault/<scenario>-<timestamp> branch name")
+    if not branch.startswith(BRANCH_PREFIXES) or branch.count("/") != 1:
+        raise ValueError("revert requires an exact change/<id> (or older fault/<name>) branch name")
     if _git(repo, "branch", "--show-current") == branch:
         raise RuntimeError("check out another branch before deleting the fault branch")
 
@@ -424,7 +361,7 @@ def revert_fault_branch(repo: Path, branch: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=(*SUPPORTED_SCENARIOS, "revert", "trigger"))
+    parser.add_argument("command", choices=(*SUPPORTED_SCENARIOS, "list", "revert", "trigger"))
     parser.add_argument("branch", nargs="?", help="Exact fault branch name for revert or trigger")
     parser.add_argument(
         "--runs",
@@ -439,19 +376,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        if args.command == "revert":
+        if args.command == "list":
+            for name, fault in FAULTS.items():
+                print(f"{name} {fault.expected}")
+        elif args.command == "revert":
             if not args.branch:
-                parser.error("revert requires an exact branch name, e.g. fault/tc01_unit_test-...")
+                parser.error("revert requires an exact branch name, e.g. change/<id>")
             revert_fault_branch(REPO_ROOT, args.branch)
         elif args.command == "trigger":
             if not args.branch:
-                parser.error("trigger requires a branch name, e.g. fault/tc10_flaky-...")
+                parser.error("trigger requires a branch name, e.g. change/<id>")
             trigger_multibranch_build(args.branch, runs=args.runs)
         else:
             if args.branch:
                 parser.error("scenario commands do not take a branch argument")
             created_branch = create_fault_branch(REPO_ROOT, args.command)
-            if args.trigger or args.command == "tc10_flaky":
+            if args.trigger or FAULTS[args.command].expected == "flaky_test":
                 trigger_multibranch_build(created_branch, runs=args.runs)
     except (GitCommandError, OSError, RuntimeError, ValueError) as error:
         LOGGER.error("Fault injection failed: %s", error)

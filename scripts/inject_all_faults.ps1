@@ -4,16 +4,17 @@
 
 .DESCRIPTION
   scripts/inject_fault.py refuses to run on main and needs a completely clean tree, so this works in a throwaway
-  git worktree next to the repository and removes it afterwards. For each round it injects:
-    tc01_unit_test, tc02_compile_syntax, tc02_compile_import, tc10_flaky
-  Each injection pushes a branch `fault/<scenario>-<timestamp>` to GitHub (with your git credentials); Jenkins finds it
-  on its next scan (every 2 minutes), builds it, and the webhook opens an incident.
+  git worktree next to the repository and removes it afterwards. For each round it injects every fault listed by
+  `inject_fault.py list` (scripts/fault_catalog.py), or only those given with -Only.
+  Each injection pushes a branch `change/<random>` to GitHub (with your git credentials); Jenkins finds it on its next
+  scan (every 2 minutes), builds it, and the webhook opens an incident. Which fault each branch carries is written to
+  results/fault_manifest.jsonl, which stays on this machine.
 
   Every injection starts from a clean copy of main. git stays on the new fault branch after an injection, so without
   that reset each fault would be built on top of the previous one and a branch would carry several faults, which have no
   single right answer to score against. A failed injection (a one-off network error) is retried once.
 
-  tc10_flaky only fails some of the time, so it needs several builds. The script asks Jenkins to scan for new branches,
+  A flaky fault only fails some of the time, so it needs several builds. The script asks Jenkins to scan for new branches,
   waits until it has found each flaky branch, then triggers the builds (inject_fault.py trigger). That needs a Jenkins
   user and API token: they are read from JENKINS_USER / JENKINS_API_TOKEN in the shell or, failing that, from .env, and
   the Jenkins address is the port Docker published (your .env JENKINS_URL is the address the containers use, which can
@@ -24,11 +25,12 @@
   `inject_fault.py revert <branch>` once the evaluation is done.
 
 .EXAMPLE
-  powershell -File scripts\inject_all_faults.ps1 -Rounds 2
+  powershell -File scripts\inject_all_faults.ps1
   .venv\Scripts\python scripts\evaluate_end_to_end.py --branches results\fault_branches.txt   # after the builds finish
 #>
 param(
-    [int]$Rounds = 2,
+    [int]$Rounds = 1,
+    [string[]]$Only = @(),
     [int]$PauseSeconds = 20,
     [int]$WaitForJenkinsMinutes = 6
 )
@@ -41,9 +43,13 @@ $python = Join-Path $repo ".venv\Scripts\python.exe"
 $work = Join-Path (Split-Path $repo -Parent) "jenkins_guadrian_fault"
 # A new name every run: a leftover branch (or worktree) from an earlier attempt must not stop this one.
 $throwaway = "demo/fault-run-" + (Get-Date -Format "yyyyMMddHHmmss")
-$scenarios = "tc01_unit_test", "tc02_compile_syntax", "tc02_compile_import", "tc10_flaky"
 
 if (-not (Test-Path $python)) { Write-Error "Cannot find $python"; exit 2 }
+$Only = @($Only | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$catalog = @(& $python (Join-Path $repo "scripts\inject_fault.py") list)
+$scenarios = @($catalog | ForEach-Object { ($_ -split " ")[0] } | Where-Object { $Only.Count -eq 0 -or $Only -contains $_ })
+$flakyScenarios = @($catalog | Where-Object { $_ -like "* flaky_test" } | ForEach-Object { ($_ -split " ")[0] })
+if ($scenarios.Count -eq 0) { Write-Error "No matching faults to inject"; exit 2 }
 if (Test-Path $work) { Write-Error "$work already exists: remove it first (git worktree remove --force `"$work`")"; exit 2 }
 
 function Read-DotEnv([string]$Name) {
@@ -116,6 +122,7 @@ function Invoke-Injection([string]$Scenario) {
 }
 
 $branches = New-Object System.Collections.Generic.List[string]
+$flakyBranches = New-Object System.Collections.Generic.List[string]
 git -C $repo worktree add -b $throwaway $work main | Out-Host
 if ($LASTEXITCODE -ne 0) { Write-Error "could not create the worktree"; exit 2 }
 
@@ -126,12 +133,12 @@ try {
             Write-Host ""
             Write-Host "=== round $round of ${Rounds}: $scenario ===" -ForegroundColor Cyan
             $branch = Invoke-Injection $scenario
-            if ($branch) { $branches.Add($branch) } else { Write-Warning "no branch for $scenario in round $round after two attempts; continuing" }
+            if ($branch) { $branches.Add($branch); if ($flakyScenarios -contains $scenario) { $flakyBranches.Add($branch) } } else { Write-Warning "no branch for $scenario in round $round after two attempts; continuing" }
             Start-Sleep -Seconds $PauseSeconds   # distinct timestamps, and a gentler load on Jenkins and the LLM quota
         }
     }
 
-    $flaky = @($branches | Where-Object { $_ -like "fault/tc10_flaky-*" })
+    $flaky = @($flakyBranches)
     if ($flaky.Count -gt 0 -and $haveCredentials) {
         Write-Host ""
         Write-Host "=== flaky branches: waiting for Jenkins to find them, then triggering several builds each ===" -ForegroundColor Cyan

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.fault_catalog import FAULTS
+
 SCRIPT = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "evaluate_end_to_end.py"))
 build_sample, score, wilson, render_markdown = SCRIPT["build_sample"], SCRIPT["score"], SCRIPT["wilson"], SCRIPT["render_markdown"]
 parse_incident_rows, scenario_of, branch_of, main = SCRIPT["parse_incident_rows"], SCRIPT["scenario_of"], SCRIPT["branch_of"], SCRIPT["main"]
@@ -44,11 +46,13 @@ def reports(tmp_path):
     return tmp_path / "reports"
 
 
-def test_ground_truth_matches_the_injector_for_all_four_faults():
-    assert EXPECTED == {
-        "tc01_unit_test": "code_test_failure", "tc02_compile_syntax": "build_compilation_failure",
-        "tc02_compile_import": "dependency_regression", "tc10_flaky": "flaky_test",
-    }
+def test_ground_truth_matches_the_injector_for_every_fault():
+    assert EXPECTED == {name: fault.expected for name, fault in FAULTS.items()}
+
+
+def test_a_neutral_branch_is_identified_only_through_the_answer_key():
+    assert scenario_of("change/abc123", {"change/abc123": "tc08_configuration_error"}) == "tc08_configuration_error"
+    assert scenario_of("change/abc123", {}) is None
 
 
 def test_the_scenario_comes_from_the_branch_name_or_the_url_encoded_job_name():
