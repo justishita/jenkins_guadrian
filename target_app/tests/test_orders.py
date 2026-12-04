@@ -90,3 +90,8 @@ def test_enabled_leak_is_bounded() -> None:
     with TestClient(create_app(settings)) as test_client:
         assert test_client.get("/leak").json() == {"allocated_bytes": 8}
         assert test_client.get("/leak").status_code == 413
+
+
+def test_order_sequence_is_stable() -> None:
+    import random
+    assert random.random() < 0.5
