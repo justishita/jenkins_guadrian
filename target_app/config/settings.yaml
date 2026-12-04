@@ -1,4 +1,4 @@
-database_url: null
+database_url: "mysql://orders-db/orders"
 database_timeout_seconds: 3
 enable_slow: false
 enable_cpu: false
