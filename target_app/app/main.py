@@ -1,5 +1,6 @@
 """FastAPI orders service with opt-in fault injection and Prometheus metrics."""
 
+import orders_pricing_rules
 import asyncio
 import hashlib
 import os
