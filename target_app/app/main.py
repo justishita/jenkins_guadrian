@@ -84,7 +84,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await database.close()
 
-    application = FastAPI(title="Orders Service", lifespan=lifespan)
+    application = FastAPI(title="Orders Service, lifespan=lifespan)
 
     @application.middleware("http")
     async def record_request_metrics(
