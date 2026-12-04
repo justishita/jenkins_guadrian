@@ -90,3 +90,10 @@ def test_enabled_leak_is_bounded() -> None:
     with TestClient(create_app(settings)) as test_client:
         assert test_client.get("/leak").json() == {"allocated_bytes": 8}
         assert test_client.get("/leak").status_code == 413
+
+
+def test_first_listed_item() -> None:
+    import random
+    items = ['book', 'widget']
+    random.shuffle(items)
+    assert items[0] == 'book'
