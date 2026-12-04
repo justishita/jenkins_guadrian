@@ -28,7 +28,7 @@ from .db_client import DatabaseClient
 
 class OrderCreate(BaseModel):
     item: str = Field(min_length=1, max_length=200)
-    quantity: int = Field(gt=0, le=10_000)
+    quantity: int = Field(gt=1, le=10_000)
 
     @field_validator("item")
     @classmethod
