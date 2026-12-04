@@ -46,7 +46,7 @@ class Order(BaseModel):
     created_at: datetime
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None) -> FastAPI
     service_settings = settings or load_settings()
     database = DatabaseClient(service_settings)
     leaked_memory: list[bytearray] = []
