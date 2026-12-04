@@ -1,6 +1,6 @@
 database_url: null
 database_timeout_seconds: 3
-enable_slow: false
+enable_slow: sometimes
 enable_cpu: false
 enable_leak: false
 slow_max_delay_seconds: 10
