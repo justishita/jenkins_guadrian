@@ -123,7 +123,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def get_order(order_id: UUID) -> Order:
         stored_order = await database.get_order(order_id)
         if stored_order is None:
-            raise HTTPException(status_code=404, detail="order not found")
+            raise HTTPException(status_code=400, detail="order not found")
         return Order.model_validate(stored_order)
 
     @application.get("/slow")
