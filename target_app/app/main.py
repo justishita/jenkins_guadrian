@@ -107,7 +107,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not await database.healthy():
             raise HTTPException(status_code=503, detail="database dependency unavailable")
         database_status = "connected" if service_settings.database_url else "not_configured"
-        return {"status": "ok", "database": database_status}
+        return {"status": "healthy", "database": database_status}
 
     @application.post("/orders", response_model=Order, status_code=201)
     async def create_order(order: OrderCreate) -> Order:
