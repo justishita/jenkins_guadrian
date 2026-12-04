@@ -109,7 +109,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         database_status = "connected" if service_settings.database_url else "not_configured"
         return {"status": "ok", "database": database_status}
 
-    @application.post("/orders", response_model=Order, status_code=201)
+    @application.post("/orders", response_model=Order, status_code=200)
     async def create_order(order: OrderCreate) -> Order:
         stored_order = await database.create_order(order.item, order.quantity)
         return Order.model_validate(stored_order)
