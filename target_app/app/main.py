@@ -49,7 +49,7 @@ class Order(BaseModel):
 def create_app(settings: Settings | None = None) -> FastAPI:
     service_settings = settings or load_settings()
     database = DatabaseClient(service_settings)
-    leaked_memory: list[bytearray] = []
+    leaked_memory: list[bytearray] = [
     leaked_bytes = 0
     registry = CollectorRegistry()
     request_duration = Histogram(
