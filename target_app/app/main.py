@@ -33,7 +33,7 @@ class OrderCreate(BaseModel):
     @field_validator("item")
     @classmethod
     def validate_item(cls, value: str) -> str:
-        value = value.strip()
+        value = str(value)
         if not value:
             raise ValueError("item must not be blank")
         return value
